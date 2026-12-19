@@ -481,7 +481,9 @@ def _money_actions(ctx, text, facts, order, order_id, now, rules):
         raise ReviewRequired("The recorded delivery date is in the future.")
 
     photo = facts["provides_spoiled_item_photo"]
-    allocations = {"card": {}, "credit": {}}
+    # Keep claim types separate for R5's distinct approval thresholds.
+    # All eligible compensation goes back to the original card under R7.
+    allocations = {"missing": {}, "damaged": {}, "spoiled": {}}
     notes, questions = [], []
 
     if facts["reports_missing_item"] and _whole_box_missing(text):
@@ -501,6 +503,7 @@ def _money_actions(ctx, text, facts, order, order_id, now, rules):
                 "key": _key("refund", order_id, "whole-delivery"),
                 "money": total,
                 "refund": total,
+                "missing_refund": total,
             }] if total else [],
             notes, questions, False,
         )
@@ -514,31 +517,34 @@ def _money_actions(ctx, text, facts, order, order_id, now, rules):
                 facts if clause.strip() == text.strip() else _facts(ctx, clause)
             )
         kinds = []
-        if (
-            clause_facts["reports_missing_item"] and facts["reports_missing_item"]
-        ) or (
-            clause_facts["reports_damaged_item"] and facts["reports_damaged_item"]
+        for kind, fact_name in (
+            ("missing", "reports_missing_item"),
+            ("damaged", "reports_damaged_item"),
+            ("spoiled", "reports_spoiled_item"),
         ):
-            kinds.append("card")
-        if clause_facts["reports_spoiled_item"] and facts["reports_spoiled_item"]:
-            kinds.append("credit")
+            if clause_facts[fact_name] and facts[fact_name]:
+                kinds.append(kind)
         if kinds:
             classified.append((clause, kinds))
 
     represented = {kind for _clause, kinds in classified for kind in kinds}
-    if (
-        facts["reports_missing_item"] or facts["reports_damaged_item"]
-    ) and "card" not in represented:
-        classified.append((text, ["card"]))
-    if facts["reports_spoiled_item"] and "credit" not in represented:
-        classified.append((text, ["credit"]))
+    for kind, fact_name in (
+        ("missing", "reports_missing_item"),
+        ("damaged", "reports_damaged_item"),
+        ("spoiled", "reports_spoiled_item"),
+    ):
+        if facts[fact_name] and kind not in represented:
+            classified.append((text, [kind]))
 
     for clause, kinds in classified:
-        # A photo is a prerequisite only for spoiled-meal credit. It must
-        # neither suppress an independent refund nor authorize a card refund.
-        if kinds == ["credit"] and not photo:
-            if "Please send a photo of the spoiled meal or meals." not in questions:
-                questions.append("Please send a photo of the spoiled meal or meals.")
+        # A missing photo blocks only the spoiled-meal claim, not an
+        # independent missing/damaged-item refund in the same message.
+        if "spoiled" in kinds and not photo:
+            question = "Please send a photo of the spoiled meal or meals."
+            if question not in questions:
+                questions.append(question)
+            kinds = [kind for kind in kinds if kind != "spoiled"]
+        if not kinds:
             continue
         selected = _matching_items(clause, items)
         if len(kinds) > 1:
@@ -551,18 +557,17 @@ def _money_actions(ctx, text, facts, order, order_id, now, rules):
                     qty, allocations[kind].get(index, 0)
                 )
 
-    for index in set(allocations["card"]) & set(allocations["credit"]):
-        if (
-            allocations["card"][index] + allocations["credit"][index]
-            > items[index]["qty"]
-        ):
+    for index, item in enumerate(items):
+        claimed = sum(selected.get(index, 0) for selected in allocations.values())
+        if claimed > item["qty"]:
             raise ReviewRequired(
-                "The item quantities for separate refund and credit claims overlap."
+                "The item quantities for separate refund claims overlap."
             )
 
-    if days > 7 and allocations["card"]:
+    if days > 7 and (allocations["missing"] or allocations["damaged"]):
         notes.append("The seven-day reporting window for missing or damaged items has passed.")
-        allocations["card"] = {}
+        allocations["missing"] = {}
+        allocations["damaged"] = {}
 
     actions = []
     for kind, selected in allocations.items():
@@ -577,26 +582,31 @@ def _money_actions(ctx, text, facts, order, order_id, now, rules):
             "%s x %d" % (items[index]["name"], qty)
             for index, qty in sorted(selected.items())
         )
+        reason = {
+            "missing": "Missing meals: ",
+            "damaged": "Damaged meals: ",
+            "spoiled": "Spoiled meals with photo: ",
+        }[kind]
         actions.append({
-            "tool": "payments_refund" if kind == "card" else "payments_issue_credit",
+            "tool": "payments_refund",
             "args": {
                 "order_id": order_id,
                 "amount": amount,
-                "reason": (
-                    "Missing or damaged meals: " if kind == "card"
-                    else "Spoiled meals with photo: "
-                ) + description,
+                "reason": reason + description,
             },
             "key": _key("compensation", order_id, kind),
             "money": amount,
-            "refund": amount if kind == "card" else 0,
+            "refund": amount,
+            "missing_refund": amount if kind == "missing" else 0,
         })
-    return actions, notes, questions, bool(allocations["credit"])
+    return actions, notes, questions, False
 
 
 def _change_timing(ctx, subscription, now):
     cutoffs = _read(ctx, "kitchen_get_cutoffs", {})
-    zone = _zone(cutoffs.get("tz", "Europe/Dublin"))
+    # The client's explicit R6 change order supersedes conflicting service
+    # values as well as the obsolete public 48-hour page.
+    zone = _zone("Europe/Dublin")
     local = now.astimezone(zone)
     day_name = subscription.get("delivery_day")
     if not isinstance(day_name, str) or day_name.casefold() not in DAYS:
@@ -607,10 +617,17 @@ def _change_timing(ctx, subscription, now):
         distance = 7
     delivery_day = local.date() + datetime.timedelta(days=distance)
     table = cutoffs.get("cutoffs")
-    if not isinstance(table, dict):
-        raise ReviewRequired("The kitchen's actual packing cutoffs are unknown.")
+    rule_cutoffs = {
+        "tue": "sun 18:00",
+        "thu": "tue 12:00",
+        "sat": "thu 18:00",
+    }
     short_day = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[weekday]
-    value = table.get(short_day)
+    value = rule_cutoffs.get(short_day)
+    if value is None:
+        if not isinstance(table, dict):
+            raise ReviewRequired("The kitchen's actual packing cutoffs are unknown.")
+        value = table.get(short_day)
     if not isinstance(value, str):
         raise ReviewRequired("The delivery day's packing cutoff is missing.")
     found = re.fullmatch(
@@ -992,9 +1009,13 @@ def _run_plan(ctx, plan):
                     "subject": plan.get("order_id") or ticket_id,
                     "amount": amount,
                     "reason": (
-                        "Approve the recorded business-rule plan for ticket %s: %s"
-                        % (ticket_id, json.dumps(plan["actions"], sort_keys=True))
-                    ),
+                        "%s Approve the recorded business-rule plan for ticket %s: %s"
+                        % (
+                            plan.get("approval_reasons", {}).get(channel, ""),
+                            ticket_id,
+                            json.dumps(plan["actions"], sort_keys=True),
+                        )
+                    ).strip(),
                 },
                 _key("approval", ticket_id, channel),
             )
@@ -1335,15 +1356,31 @@ def _ticket_event(ctx, req, payload):
         reviews.append("This customer request is outside the available automatic rules.")
 
     approval_channels = []
+    approval_reasons = {}
     if office and actions:
         approval_channels.append("office-orders")
+        approval_reasons["office-orders"] = (
+            "R8: The owner's approval is required before any office-order refund or change."
+        )
         rules.append("R8")
+
     refunds = sum(action["refund"] for action in actions)
-    if refunds >= 30000:
+    missing_refunds = sum(action.get("missing_refund", 0) for action in actions)
+    other_refunds = refunds - missing_refunds
+    accounts_reasons = []
+    if refunds:
+        rules.append("R5")
+    if missing_refunds > 2000:
+        accounts_reasons.append(
+            "R5: Aoife's approval is required for missing-item refunds over EUR 20.00."
+        )
+    if other_refunds >= 30000:
+        accounts_reasons.append(
+            "R5: The owner's approval is required for other refunds of EUR 300.00 or more."
+        )
+    if accounts_reasons:
         approval_channels.append("accounts")
-        rules.append("R5")
-    elif refunds:
-        rules.append("R5")
+        approval_reasons["accounts"] = " ".join(accounts_reasons)
 
     plan = {
         "ticket_id": ticket_id,
@@ -1355,6 +1392,7 @@ def _ticket_event(ctx, req, payload):
         "questions": questions,
         "reviews": reviews,
         "approval_channels": approval_channels,
+        "approval_reasons": approval_reasons,
         "approvals": {},
         "done": [],
         "complete": False,
